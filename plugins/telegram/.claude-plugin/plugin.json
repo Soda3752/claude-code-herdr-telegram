@@ -1,0 +1,11 @@
+{
+  "name": "herdr-telegram",
+  "description": "Fork of the official Telegram channel plugin (claude-plugins-official/telegram 0.0.7) for the Herdr coordinator. Same behaviour, split into modules with a test harness. Load only via --plugin-dir from start.sh.",
+  "version": "0.0.7-herdr.1",
+  "keywords": [
+    "telegram",
+    "messaging",
+    "channel",
+    "mcp"
+  ]
+}

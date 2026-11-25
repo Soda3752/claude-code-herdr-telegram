@@ -1,0 +1,7 @@
+node_modules/
+.DS_Store
+# 安裝時由 CLAUDE.template.md 產生，內容含本機路徑與群組 id
+/CLAUDE.md
+CLAUDE.local.md
+.env
+*.bak-*

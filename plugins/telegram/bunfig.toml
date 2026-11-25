@@ -1,0 +1,5 @@
+[test]
+# Runs before any test file is loaded: points TELEGRAM_STATE_DIR at a fresh
+# temp dir and sets a fake token, so nothing under test can reach the real
+# ~/.claude/channels/telegram (access.json, .env, bot.pid).
+preload = ["./test/preload.ts"]

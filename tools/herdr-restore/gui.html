@@ -1,0 +1,227 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>復原 Herdr 環境</title>
+<style>
+  :root {
+    --bg: #f6f6f4; --card: #ffffff; --ink: #1d1d1b; --muted: #6b6b66; --line: #e3e2dc;
+    --ok: #2f8f4e; --off: #b0afa8; --warn: #c27c0e; --bad: #c0392b; --accent: #3a5bd9;
+    --chip: #f1f0ec; --log: #fbfbf9; --log-ink: #3c3c38;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17171a; --card: #212125; --ink: #ecebe6; --muted: #9a998f; --line: #34343a;
+      --chip: #2b2b30; --log: #1c1c20; --log-ink: #cfcfc7; --accent: #7d95ff;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; overscroll-behavior: none; }
+  main, #log { overscroll-behavior: contain; }
+  body { margin: 0; font: 14px/1.45 -apple-system, "PingFang TC", sans-serif; background: var(--bg); color: var(--ink);
+         display: grid; grid-template-rows: auto 1fr 150px; height: 100vh; }
+  header { display: flex; align-items: center; gap: 12px; padding: 14px 18px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 16px; margin: 0; }
+  header .meta { color: var(--muted); font-size: 13px; }
+  header .spacer { flex: 1; }
+  .dry { background: var(--warn); color: #fff; border-radius: 4px; padding: 1px 8px; font-size: 12px; }
+  button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--card); color: var(--ink);
+           border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger:hover:not(:disabled) { border-color: var(--bad); color: var(--bad); }
+  button:disabled { opacity: .45; cursor: default; }
+  main { overflow: auto; padding: 16px 18px; display: grid; gap: 14px;
+         grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); align-content: start; align-items: start; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .card h2 { font-size: 15px; margin: 0; display: flex; align-items: center; gap: 8px; }
+  .card .sub { color: var(--muted); font-size: 12px; margin: 2px 0 10px; }
+  .row { display: flex; align-items: center; gap: 8px; }
+  .row .grow { flex: 1; min-width: 0; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; flex: none; background: var(--off); }
+  .dot.on, .dot.idle { background: var(--ok); } .dot.working { background: var(--accent); }
+  .dot.blocked { background: var(--warn); } .dot.done { background: var(--ok); } .dot.gone { background: var(--bad); }
+  .mem { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .mem.big { color: var(--warn); font-weight: 600; }
+  .card { min-width: 0; }
+  .items { grid-template-columns: minmax(0, 1fr); margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; display: grid; gap: 4px; }
+  .item { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; }
+  .item:hover { background: var(--chip); }
+  .item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .agent { color: var(--muted); font-size: 12px; }
+  .item .st { color: var(--muted); font-size: 12px; width: 44px; flex: none; }
+  .item .mem { width: 62px; text-align: right; flex: none; }
+  .item .btns { display: flex; gap: 4px; flex: none; }
+  .item .btns button { padding: 3px 8px; }
+  .empty { color: var(--muted); font-size: 12px; }
+  footer { background: var(--log); color: var(--log-ink); display: grid; grid-template-rows: auto 1fr; border-top: 1px solid var(--line); }
+  footer .bar { display: flex; gap: 10px; align-items: center; padding: 6px 14px; font-size: 12px; border-bottom: 1px solid var(--line); color: var(--muted); }
+  #log:empty::before { content: "按下任一按鈕後，執行過程會即時顯示在這裡"; color: var(--muted); }
+  #log { margin: 0; padding: 8px 14px; overflow: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; white-space: pre-wrap; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.35); display: none; align-items: center; justify-content: center; }
+  .modal.show { display: flex; }
+  .modal .box { background: var(--card); border-radius: 10px; padding: 18px 20px; width: min(440px, 90vw); border: 1px solid var(--line); }
+  .modal p { margin: 0 0 14px; white-space: pre-wrap; }
+  .modal .btns { display: flex; justify-content: flex-end; gap: 8px; }
+  .more { position: relative; }
+  .more .icon { padding: 2px 10px; font-size: 16px; line-height: 1.2; }
+  .more .menu { display: none; position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; background: var(--card);
+                border: 1px solid var(--line); border-radius: 8px; padding: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.15); min-width: 120px; }
+  .more.open .menu { display: grid; }
+  .more .menu button { text-align: left; border: none; }
+  .loading { color: var(--muted); padding: 30px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>復原 Herdr 環境</h1>
+  <span id="dry"></span>
+  <span class="meta" id="summary">讀取中⋯</span>
+  <span class="spacer"></span>
+  <button id="refresh">重新整理</button>
+  <button class="primary" id="all">全部復原</button>
+</header>
+<main id="cards"><div class="loading">讀取群組與記憶體（約 10 秒）⋯</div></main>
+<footer>
+  <div class="bar"><b>執行紀錄</b><span id="runstate">待命</span><span class="spacer" style="flex:1"></span><button id="clear">清除紀錄</button></div>
+  <pre id="log"></pre>
+</footer>
+<div class="modal" id="modal"><div class="box"><p id="mtext"></p>
+  <div class="btns"><button id="mno">取消</button><button class="primary" id="myes">確定</button></div></div></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let running = false;
+
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+const fmtMem = (mb) => mb == null ? "" : mb >= 1024 ? (mb / 1024).toFixed(1) + " GB" : mb + " MB";
+const STATUS = { idle: "閒置", working: "工作中", blocked: "等待中", done: "完成", unknown: "未知", "休眠中": "休眠中", "已不在": "已不在" };
+
+function ask(text) {
+  return new Promise((resolve) => {
+    $("mtext").textContent = text;
+    $("modal").classList.add("show");
+    const close = (v) => { $("modal").classList.remove("show"); resolve(v); };
+    $("myes").onclick = () => close(true);
+    $("mno").onclick = () => close(false);
+  });
+}
+
+function toggleMore(ev, b) {
+  ev.stopPropagation();
+  const box = b.parentElement, wasOpen = box.classList.contains("open");
+  document.querySelectorAll(".more.open").forEach((m) => m.classList.remove("open"));
+  if (!wasOpen) box.classList.add("open");
+}
+document.addEventListener("click", () => document.querySelectorAll(".more.open").forEach((m) => m.classList.remove("open")));
+
+function logLine(s) { const el = $("log"); el.textContent += s + "\n"; el.scrollTop = el.scrollHeight; }
+function setRunning(v, label) {
+  running = v;
+  document.querySelectorAll("button[data-act], #all").forEach((b) => (b.disabled = v));
+  $("runstate").textContent = v ? "執行中：" + label : "待命";
+}
+function runDone(code) {
+  logLine(code === 0 ? "── 完成 ──" : `── 結束（代碼 ${code}）──`);
+  setRunning(false);
+  load(false);
+}
+
+async function act(action, target, label, warn) {
+  if (running) return;
+  if (warn && !(await ask(warn))) return;
+  setRunning(true, label);
+  const ok = await pywebview.api.run(action, target || "");
+  if (!ok) { setRunning(false); logLine("⚠️ 已有動作在執行，等它結束再試"); }
+}
+
+function btn(label, action, target, runLabel, warn, cls = "", disabled = "") {
+  return `<button data-act class="${cls}" ${disabled} onclick='act(${JSON.stringify(action)}, ${JSON.stringify(target)}, ${JSON.stringify(runLabel)}, ${JSON.stringify(warn)})'>${label}</button>`;
+}
+
+function itemRow(g, it) {
+  const st = it.pane ? it.status : it.closed ? "休眠中" : "已不在";
+  const big = it.mem != null && it.mem >= 700 ? " big" : "";
+  const who = `${g.workspace}・${it.label}`;
+  const busy = it.status === "working" ? "\n\n⚠️ 它正在工作，會中斷手上的事。" : "";
+  const delWarn = `刪除「${who}」？\n會關掉 pane、刪掉紀錄${g.kind === "topic" ? "、解除 topic 綁定" : ""}，並刪除 Telegram 上的 topic「${it.label}」——聊天紀錄會永久消失，無法復原。` + busy;
+  let buttons;
+  if (it.closed) {
+    buttons = btn("重啟", "reopen", it.target, who + " 重啟", `重新打開「${who}」？\n會開回同名 tab，接回原對話。`) +
+              btn("刪除", "delete", it.delete, who + " 刪除", delWarn, "danger");
+  } else if (!it.pane) {
+    buttons = `<button disabled title="pane 已不在；topic 下次收到訊息時外掛會自動開新的">重啟</button>` +
+              btn("刪除", "delete", it.delete, who + " 刪除", delWarn, "danger");
+  } else {
+    const restartWarn = g.kind === "topic"
+      ? `重啟專案 topic「${it.label}」？\n舊 pane 會先寫交接摘要，接班 pane 接手後才關舊的（約 2～12 分鐘）。`
+      : `重啟「${who}」？\n會停掉 pane ${it.pane}，再接回原對話。` + busy;
+    buttons = btn("重啟", g.kind === "topic" ? "topic" : "role", it.target, who + " 重啟", restartWarn) +
+              btn("休眠", "close", it.pane, who + " 休眠", `讓「${who}」休眠？\n會停掉 Claude、關掉 tab 釋放記憶體，紀錄會留著，之後按「重啟」接回原對話。` + busy) +
+              btn("刪除", "delete", it.delete, who + " 刪除", delWarn, "danger");
+  }
+  return `<div class="item">
+    <span class="dot ${it.pane ? esc(st) : (it.closed ? "" : "gone")}"></span>
+    <span class="name" title="${esc(it.pane || it.target)}">${esc(it.label)} <span class="agent">${esc(it.agent || "")}</span></span>
+    <span class="st">${esc(STATUS[st] || st)}</span>
+    <span class="mem${big}">${fmtMem(it.mem)}</span>
+    <span class="btns">${buttons}</span>
+  </div>`;
+}
+
+function card(g) {
+  const forceWarn = `強制重啟「${g.workspace}」總管？\n在線也會重開、接回原對話，期間約 1 分鐘收不到 Telegram。` +
+    (g.kind === "topic" ? "\n\n⚠️ 這是 Herdr 總管本身（Telegram 橋樑）。" : "");
+  const items = g.items.length ? g.items.map((it) => itemRow(g, it)).join("") :
+    `<div class="empty">${g.kind === "topic" ? "沒有綁定的專案 topic" : "還沒開角色 pane"}</div>`;
+  return `<section class="card">
+    <h2><span class="dot ${g.online ? "on" : ""}"></span>${esc(g.workspace)}<span class="spacer" style="flex:1"></span>
+      <span class="mem">${g.total != null ? "合計 " + fmtMem(g.total) : ""}</span></h2>
+    <div class="sub">@${esc(g.bot)}${g.closed ? " · 休眠中（全部復原會跳過）" : g.online ? "" : " · bot 離線"}${g.pane ? " · 總管 " + esc(g.pane) : ""}${g.mem != null ? " · " + fmtMem(g.mem) : ""}</div>
+    <div class="row">
+      <button data-act onclick='act("restore", ${JSON.stringify(g.name)}, ${JSON.stringify(g.workspace + " 復原")})' ${g.online ? 'title="bot 在線，復原會直接跳過"' : ""}>復原</button>
+      ${!g.online ? `<button disabled title="總管目前離線，按「復原」接回">${g.closed ? "休眠中" : "離線"}</button>` : ""}${g.online ? btn("休眠", "close-master", g.name, g.workspace + " 總管休眠", `讓「${g.workspace}」總管休眠？\nbot 會離線、收不到 Telegram，tab 留著` + (g.kind === "role" && g.items.some((i) => i.pane) ? `；底下 ${g.items.filter((i) => i.pane).length} 個角色 pane 也會一起休眠` : "") + `。\n按「復原」就把總管${g.kind === "role" ? "和角色" : ""}一起接回原對話。` + (g.kind === "topic" ? "\n\n⚠️ 這是 Herdr 總管本身（Telegram 橋樑），休眠後只能在電腦上按復原。" : "")) : ""}
+      <span style="flex:1"></span>
+      <div class="more"><button class="icon" title="更多" onclick="toggleMore(event, this)">⋯</button>
+        <div class="menu">${btn("強制重啟", "force", g.name, g.workspace + " 強制重啟", forceWarn)}${g.kind === "role" && g.items.length ? btn("刪除", "clear-roles", g.name, g.workspace + " 刪除",
+          `刪除「${g.workspace}」的所有角色？\n會刪掉 ${g.items.length} 個角色 pane（含休眠中的）和它們在 Telegram 上的 topic——聊天紀錄會永久消失，無法復原。\n總管與 bot 保留。`, "danger") : ""}</div></div>
+    </div>
+    <div class="items">${items}</div>
+  </section>`;
+}
+
+async function load(withMemory = true) {
+  $("summary").textContent = withMemory ? "讀取中（含記憶體）⋯" : "更新狀態⋯";
+  const s = await pywebview.api.state(withMemory);
+  $("dry").innerHTML = s.dry_run ? '<span class="dry">空跑模式：不會真的動 pane</span>' : "";
+  if (!s.herdr_up) {
+    $("cards").innerHTML = '<div class="loading">Herdr 沒有在執行。按「全部復原」會開 iTerm 啟動 Herdr 並接回所有總管。</div>';
+    $("summary").textContent = "Herdr 未執行";
+    return;
+  }
+  const keep = withMemory ? null : window._lastMem;
+  if (keep) { // 只更新狀態時沿用上次的記憶體數字
+    for (const g of s.groups) {
+      const old = keep[g.name]; if (!old) continue;
+      g.mem = old.mem; g.total = old.total;
+      for (const it of g.items) it.mem = old.items[it.target];
+    }
+  }
+  if (withMemory) {
+    window._lastMem = Object.fromEntries(s.groups.map((g) => [g.name, { mem: g.mem, total: g.total, items: Object.fromEntries(g.items.map((i) => [i.target, i.mem])) }]));
+  }
+  const groups = [...s.groups].sort((a, b) => (b.total || 0) - (a.total || 0));
+  $("cards").innerHTML = groups.map(card).join("");
+  const online = s.groups.filter((g) => g.online).length;
+  const total = s.total_mem ?? (keep ? s.groups.reduce((n, g) => n + (g.total || 0), 0) : null);
+  $("summary").textContent = `${online}/${s.groups.length} 個總管在線` + (total != null ? ` · 合計 ${fmtMem(total)}` : "");
+  if (running) setRunning(true, $("runstate").textContent.replace("執行中：", ""));
+}
+
+$("refresh").onclick = () => load(true);
+$("clear").onclick = () => ($("log").textContent = "");
+$("all").onclick = () => act("all", "", "全部復原", "全部復原？\n只處理 bot 不在線的總管，在線的會跳過。");
+window.addEventListener("pywebviewready", () => load(true));
+</script>
+</body>
+</html>

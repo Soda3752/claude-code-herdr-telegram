@@ -1,0 +1,6 @@
+✻ Doodling… (45s · ↓ 3.6k tokens)
+❯
+   模型: Opus 5.5  cwd: /Users/user/Desktop/Projects/Agents-wt/demo-601/plugins/telegram 
+   上下文: [██░░░░░░░░░░░░░░] 120k/1.0M (12%)  风格: default  思考: medium 
+   会话: 16.0%  重置: 3时 10分  周用量: 3.0% 
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← 1 agent
