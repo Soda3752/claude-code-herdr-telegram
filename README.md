@@ -66,13 +66,13 @@ Herdr ── workspace「Agents」：總管
 3. 下載這個 repo：
 
    ```sh
-   git clone https://github.com/Soda3752/herdr-telegram-master.git
+   git clone https://github.com/Soda3752/claude-code-herdr-telegram.git
    ```
 
 4. 開啟 herdr，在 herdr 裡進入 repo 資料夾，然後啟動 claude：
 
    ```sh
-   cd herdr-telegram-master
+   cd claude-code-herdr-telegram
    claude
    ```
 
@@ -101,13 +101,13 @@ Herdr ── workspace「Agents」：總管
 4. 下載這個 repo：
 
    ```powershell
-   git clone https://github.com/Soda3752/herdr-telegram-master.git
+   git clone https://github.com/Soda3752/claude-code-herdr-telegram.git
    ```
 
 5. 開啟 herdr，在 herdr 裡進入 repo 資料夾，然後啟動 claude：
 
    ```powershell
-   cd herdr-telegram-master
+   cd claude-code-herdr-telegram
    claude
    ```
 
@@ -125,6 +125,55 @@ Claude 會照 `.claude/skills/install-herdr-master/SKILL.md` 一步一步帶你�
 6. 產生 `CLAUDE.md`，把 skill 裝到 `~/.claude/skills/`
 7. 最後檢查一次所有設定
 8. 在 herdr 的 `Agents` workspace 啟動總管，請你從 Telegram 傳一句話測試
+
+### 設定 Telegram：bot、群組 topic、管理員
+
+「幫我安裝」會帶你做這段；手動安裝也要先做完這段。全程在 Telegram App 裡操作，約 5 分鐘。
+
+#### 1. 建立 bot
+
+1. 在 Telegram 搜尋 **@BotFather**，傳 `/newbot`。
+2. 輸入顯示名稱，例如 `我的總管`。
+3. 輸入 username，必須以 `bot` 結尾，例如 `jane_master_bot`。
+4. BotFather 回傳一串 token，形狀像 `123456789:AAH...`。**token 是機密**，只貼給安裝流程，不要寫進 repo 或傳給別人。
+5. 再傳 `/setprivacy` 給 BotFather，選剛建的 bot，選 `Disable`。沒關掉的話，bot 在群組裡只看得到 `/指令` 和 @ 它的訊息。
+
+token 外洩時，對 BotFather 傳 `/revoke` 換一組新的，再重跑 `write-config.ts`。
+
+#### 2. 建立群組並開啟 topic
+
+1. 用你自己的帳號**私訊** bot，傳任意一句話，例如 `hi`。這一步讓腳本抓得到你的 user_id。
+2. 新建一個群組，把 bot 加進去。
+3. 開啟群組設定 →「編輯」→ 打開「主題（Topics）」。開啟後群組會變成「超級群組」，群組 id 以 `-100` 開頭。
+4. 每個專案的 topic 不用手動建。在專案的 claude 說「綁 telegram topic」，bot 會自動建同名 topic。
+
+#### 3. 把 bot 設為群組管理員
+
+1. 群組設定 →「管理員」→「新增管理員」→ 選你的 bot。
+2. 至少勾選這兩項權限：
+   - **管理主題（Manage Topics）**：bot 才能建立、改名、關閉 topic
+   - **刪除訊息（Delete Messages）**：bot 才能清掉自己的狀態卡等舊訊息
+3. 儲存後，在群組傳一句 `@<bot username> hi`。
+
+#### 4. 抓 id、設定誰能下指令
+
+總管**還沒啟動**時執行（總管在跑時會拿到 409 Conflict）：
+
+```sh
+bun scripts/detect-ids.ts --token <token>
+```
+
+輸出會列出 bot 名稱、傳過訊息的人的 user_id、群組的 chat_id。列表是空的就再傳一句後重跑。
+
+接著用 `write-config.ts` 寫設定（見下方「手動安裝」）。誰能下指令由 `~/.claude/channels/telegram/access.json` 決定：
+
+| 欄位 | 意思 |
+| --- | --- |
+| `allowFrom` | 允許私訊 bot 下指令的 user_id 清單。只放你自己（和你信任的人） |
+| `groups.<群組 id>.allowFrom` | 群組裡誰的訊息算指令。空陣列 `[]` 代表群組所有成員都能下指令 |
+| `groups.<群組 id>.requireMention` | `true` 時，主聊天室要 @bot 才會回；topic 裡不用 @ |
+
+要加人時，請那個人先私訊 bot 一句話，重跑 `detect-ids.ts` 拿到他的 user_id，再加進 `allowFrom`。改完要重開總管才會生效。
 
 ### 手動安裝
 
