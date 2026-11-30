@@ -46,6 +46,7 @@ import { answerPrompt, closedPrompt } from './agentRole.ts'
 import type { PluginContext } from './context.ts'
 import { sendText } from './delivery.ts'
 import { getThread } from './topics.ts'
+import { wakeIfAsleep } from './topicBinding.ts'
 
 export type AskStatus = 'queued' | 'pending' | 'awaiting_text' | 'reviewing' | 'answered' | 'cancelled' | 'chat' | 'expired'
 
@@ -432,6 +433,24 @@ function pickedText(q: AskQuestion, a: AskAnswer): string {
   return a.choice != null ? `${a.choice}. ${q.choices[a.choice - 1]}` : a.text!
 }
 
+/**
+ * The asking pane, woken first if auto-sleep put it to sleep meanwhile. A new
+ * pane id is saved on the record, so a failed prompt retries the live pane.
+ */
+async function routePane(pc: PluginContext, r: AskRecord): Promise<string> {
+  const pane = await wakeIfAsleep(pc, r.route!.pane, { chat_id: r.chat_id, thread_id: r.thread_id })
+  if (pane !== r.route!.pane) {
+    r.route = { ...r.route!, pane }
+    const file = loadAsks(pc)
+    const fresh = file.asks[r.id]
+    if (fresh?.route) {
+      fresh.route = { ...fresh.route, pane }
+      saveAsks(pc, file)
+    }
+  }
+  return pane
+}
+
 async function deliverAnswer(pc: PluginContext, r: AskRecord): Promise<boolean> {
   if (r.status === 'cancelled' || r.status === 'chat') return deliverClosed(pc, r)
   const qs = questionsOf(r)
@@ -440,7 +459,7 @@ async function deliverAnswer(pc: PluginContext, r: AskRecord): Promise<boolean> 
   if (r.route) {
     const text = answerPrompt(r.route.nonce, qs.map((q, i) => ({ question: q.question, picked: pickedText(q, answers[i]!) })))
     try {
-      await pc.herdr.prompt(r.route.pane, text)
+      await pc.herdr.prompt(await routePane(pc, r), text)
     } catch (err) {
       pc.log(`telegram channel: failed to send ask answer ${r.id} to pane ${r.route.pane}, will retry: ${err}\n`)
       return false
@@ -515,7 +534,7 @@ async function deliverClosed(pc: PluginContext, r: AskRecord): Promise<boolean> 
       by.text,
     )
     try {
-      await pc.herdr.prompt(r.route.pane, text)
+      await pc.herdr.prompt(await routePane(pc, r), text)
     } catch (err) {
       pc.log(`telegram channel: failed to send closed ask ${r.id} to pane ${r.route.pane}, will retry: ${err}\n`)
       return false

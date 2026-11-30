@@ -47,7 +47,7 @@
   .items { grid-template-columns: minmax(0, 1fr); margin-top: 10px; border-top: 1px dashed var(--line); padding-top: 8px; display: grid; gap: 4px; }
   .item { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 6px; }
   .item:hover { background: var(--chip); }
-  .item .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .name { flex: 1; min-width: 0; overflow: hidden; }
   .item .agent { color: var(--muted); font-size: 12px; }
   .item .st { color: var(--muted); font-size: 12px; width: 44px; flex: none; }
   .item .mem { width: 62px; text-align: right; flex: none; }
@@ -70,6 +70,16 @@
   .more.open .menu { display: grid; }
   .more .menu button { text-align: left; border: none; }
   .loading { color: var(--muted); padding: 30px; }
+  .auto { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+  .auto select, .auto input { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--card); color: var(--ink);
+                              border-radius: 6px; padding: 3px 6px; }
+  .auto input { width: 52px; }
+  .auto .warn { color: var(--bad); }
+  .item .name .line { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .idle { display: block; color: var(--muted); font-size: 11px; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .item .idle.soon { color: var(--warn); font-weight: 600; }
+  .item .lock { padding: 3px 6px; }
+  .item .lock.on { border-color: var(--accent); color: var(--accent); }
 </style>
 </head>
 <body>
@@ -78,6 +88,7 @@
   <span id="dry"></span>
   <span class="meta" id="summary">讀取中⋯</span>
   <span class="spacer"></span>
+  <span class="auto" id="auto"></span>
   <button id="refresh">重新整理</button>
   <button class="primary" id="all">全部復原</button>
 </header>
@@ -139,8 +150,42 @@ function btn(label, action, target, runLabel, warn, cls = "", disabled = "") {
   return `<button data-act class="${cls}" ${disabled} onclick='act(${JSON.stringify(action)}, ${JSON.stringify(target)}, ${JSON.stringify(runLabel)}, ${JSON.stringify(warn)})'>${label}</button>`;
 }
 
+// 自動休眠：閒置倒數、休眠方式、白名單鎖
+let autoCfg = null;
+function idleText(it) {
+  if (it.closed) return { text: `💤 ${it.auto ? "自動" : "手動"}${it.since ? " " + it.since : ""}`, cls: "" };
+  if (!it.pane || !autoCfg || autoCfg.mode === "off") return { text: "", cls: "" };
+  if (it.never) return { text: "🔒 永不休眠", cls: "" };
+  if (it.idle_min == null) return { text: "", cls: "" };
+  // 「閒置 24/30 分」＝已閒置 24 分、30 分休眠
+  const base = `閒置 ${Math.min(it.idle_min, 999)}/${autoCfg.idleMinutes} 分`;
+  if (autoCfg.mode === "observe") return { text: base + "（觀察）", cls: "" };
+  return { text: base, cls: it.left_min <= 5 ? "soon" : "" };
+}
+function lockBtn(it) {
+  if (it.closed || !it.pane || !it.eligible) return "";
+  return `<button class="lock ${it.never ? "on" : ""}" title="${it.never ? "目前永不休眠，點一下改回自動休眠" : "點一下設為永不休眠"}"
+    onclick='toggleNever(${JSON.stringify(it.key)})'>🔒</button>`;
+}
+async function toggleNever(key) { await pywebview.api.toggle_never(key); load(false); }
+async function setAuto(mode, minutes) {
+  if (mode === "on" && !(await ask("啟用自動休眠？\n閒置超過門檻的 topic pane 會被關掉以釋放記憶體，有人在 topic 打字或用 wake-send 找它時自動接回原對話。"))) { renderAuto(autoCfg); return; }
+  await pywebview.api.set_auto(mode ?? null, minutes ?? null);
+  load(false);
+}
+function renderAuto(a) {
+  autoCfg = a;
+  if (!a) { $("auto").innerHTML = ""; return; }
+  const opt = (v, t) => `<option value="${v}" ${a.mode === v ? "selected" : ""}>${t}</option>`;
+  $("auto").innerHTML = `自動休眠
+    <select onchange="setAuto(this.value)">${opt("observe", "觀察中")}${opt("on", "啟用")}${opt("off", "關閉")}</select>
+    門檻 <input type="number" min="5" max="1440" value="${a.idleMinutes}" onchange="setAuto(null, Number(this.value))"> 分
+    · ${a.alive ? "常駐 ✅" : '<span class="warn" title="重開總管（./start.sh）會帶起來">常駐未執行</span>'}`;
+}
+
 function itemRow(g, it) {
   const st = it.pane ? it.status : it.closed ? "休眠中" : "已不在";
+  const idle = idleText(it);
   const big = it.mem != null && it.mem >= 700 ? " big" : "";
   const who = `${g.workspace}・${it.label}`;
   const busy = it.status === "working" ? "\n\n⚠️ 它正在工作，會中斷手上的事。" : "";
@@ -162,10 +207,9 @@ function itemRow(g, it) {
   }
   return `<div class="item">
     <span class="dot ${it.pane ? esc(st) : (it.closed ? "" : "gone")}"></span>
-    <span class="name" title="${esc(it.pane || it.target)}">${esc(it.label)} <span class="agent">${esc(it.agent || "")}</span></span>
-    <span class="st">${esc(STATUS[st] || st)}</span>
+    <span class="name" title="${esc((it.pane || it.target) + (it.agent ? "・" + it.agent : ""))}"><span class="line">${esc(it.label)}</span><span class="idle ${idle.cls}">${esc([it.closed || (st === "idle" && idle.text) ? "" : STATUS[st] || st, idle.text].filter(Boolean).join("・"))}</span></span>
     <span class="mem${big}">${fmtMem(it.mem)}</span>
-    <span class="btns">${buttons}</span>
+    <span class="btns">${lockBtn(it)}${buttons}</span>
   </div>`;
 }
 
@@ -194,6 +238,7 @@ async function load(withMemory = true) {
   $("summary").textContent = withMemory ? "讀取中（含記憶體）⋯" : "更新狀態⋯";
   const s = await pywebview.api.state(withMemory);
   $("dry").innerHTML = s.dry_run ? '<span class="dry">空跑模式：不會真的動 pane</span>' : "";
+  renderAuto(s.auto);
   if (!s.herdr_up) {
     $("cards").innerHTML = '<div class="loading">Herdr 沒有在執行。按「全部復原」會開 iTerm 啟動 Herdr 並接回所有總管。</div>';
     $("summary").textContent = "Herdr 未執行";
@@ -222,6 +267,7 @@ $("refresh").onclick = () => load(true);
 $("clear").onclick = () => ($("log").textContent = "");
 $("all").onclick = () => act("all", "", "全部復原", "全部復原？\n只處理 bot 不在線的總管，在線的會跳過。");
 window.addEventListener("pywebviewready", () => load(true));
+setInterval(() => { if (!running && window.pywebview) load(false); }, 60000); // 倒數每分鐘更新
 </script>
 </body>
 </html>

@@ -161,7 +161,7 @@ describe('topic binding: inbound', () => {
     expect(herdr.tabs).toHaveLength(0)
     expect(herdr.starts).toHaveLength(0)
     expect(herdr.prompts).toEqual([{ pane: 'wP0:pR', text: `${userTag('cafe1234')} 使用者在 topic「${WS}」說：\n接著做` }])
-    expect(sentTexts().some(t => t.includes('正在接回「demo-shop」'))).toBe(true)
+    expect(sentTexts().some(t => t.includes('正在喚醒「demo-shop」'))).toBe(true)
   })
 
   test('agent pane gone, or a binding from before project agents → a new agent', async () => {
@@ -438,6 +438,54 @@ describe('topic binding: pane events', () => {
     expect(herdr.prompts[0]!.text).toContain('答案：2. 留')
     expect(h.channel()).toHaveLength(0)
     expect(noticeEdits()).toHaveLength(1)
+  })
+
+  test('asker fell asleep before the answer → woken first, the answer goes to its new pane', async () => {
+    await setup()
+    const a = bindAgent()
+    const file = watch()
+    appendEvent(ev('block', a.pane, { block: { kind: 'needs_input', question: '要拆嗎？', choices: ['拆', '留'] } }), file)
+    await watchers[0]!.drain()
+    const askMsg = h.fake.lastCall('sendMessage')!
+    // auto-sleep closes the pane while the question is open
+    const closed = join(mkdtempSync(join(tmpdir(), 'closed-')), 'herdr-closed.json')
+    writeFileSync(closed, JSON.stringify({ [`agents:${WS}`]: { kind: 'topic', chat: CHAT, topic: WS, pane: a.pane } }))
+    process.env.HERDR_CLOSED_FILE = closed
+    const reopened: string[] = []
+    herdr.reopenClosed = async (key: string) => {
+      reopened.push(key)
+      writeFileSync(closed, '{}')
+      herdr.agents.push({ pane_id: 'wP0:pR', workspace_id: 'wP0', agent_status: 'idle' })
+      setBinding(h.pc, CHAT, WS, 'wP0:pR', a.nonce)
+    }
+    try {
+      const data = askMsg.reply_markup.inline_keyboard[0][1].callback_data as string
+      await h.receive(callbackQuery(ALICE, data, { message_id: askMsg.message_id ?? 1, chat_id: ALICE.id }))
+    } finally {
+      delete process.env.HERDR_CLOSED_FILE
+    }
+    expect(reopened).toEqual([`agents:${WS}`])
+    expect(herdr.prompts).toHaveLength(1)
+    expect(herdr.prompts[0]!.pane).toBe('wP0:pR')
+    expect(herdr.prompts[0]!.text).toContain('答案：2. 留')
+    expect(sentTexts().some(t => t.includes('正在喚醒'))).toBe(true)
+  })
+
+  test('asker already woken under a new pane id → the answer is routed through its topic', async () => {
+    await setup()
+    const a = bindAgent()
+    const file = watch()
+    appendEvent(ev('block', a.pane, { block: { kind: 'needs_input', question: '要拆嗎？', choices: ['拆', '留'] } }), file)
+    await watchers[0]!.drain()
+    const askMsg = h.fake.lastCall('sendMessage')!
+    herdr.agents = herdr.agents.filter(x => x.pane_id !== a.pane)
+    herdr.agents.push({ pane_id: 'wP0:pS', workspace_id: 'wP0', agent_status: 'idle' })
+    setBinding(h.pc, CHAT, WS, 'wP0:pS', a.nonce)
+    const data = askMsg.reply_markup.inline_keyboard[0][0].callback_data as string
+    await h.receive(callbackQuery(ALICE, data, { message_id: askMsg.message_id ?? 1, chat_id: ALICE.id }))
+    expect(herdr.prompts).toHaveLength(1)
+    expect(herdr.prompts[0]!.pane).toBe('wP0:pS')
+    expect(herdr.prompts[0]!.text).toContain('答案：1. 拆')
   })
 
   test("❌ 取消 on the agent's block question goes back to the pane with the nonce", async () => {
@@ -719,6 +767,79 @@ describe('role topics (team groups): straight to the tab of the same name', () =
     expect(herdr.prompts).toHaveLength(0)
     expect(h.channel()).toHaveLength(1)
     expect(h.channel()[0]!.meta.topic).toBe('研究')
+  })
+
+  function sleepRecords(records: Record<string, unknown>): string {
+    const file = join(mkdtempSync(join(tmpdir(), 'closed-role-')), 'herdr-closed.json')
+    writeFileSync(file, JSON.stringify(records))
+    process.env.HERDR_CLOSED_FILE = file
+    return file
+  }
+
+  test('a sleeping role pane is woken by a message in its topic, then gets the message', async () => {
+    await roleSetup()
+    let asleep = true
+    const base = herdr.listAgents.bind(herdr)
+    herdr.listAgents = async () => {
+      const j = JSON.parse(await base())
+      if (asleep) j.result.agents = j.result.agents.filter((a: { pane_id: string }) => a.pane_id !== ROLE)
+      return JSON.stringify(j)
+    }
+    const file = sleepRecords({ '超級團隊:PM': { kind: 'role', chat: Number(CHAT), topic: 'PM', pane: 'w82:pOLD' } })
+    const reopened: string[] = []
+    herdr.reopenClosed = async (key: string) => {
+      reopened.push(key)
+      writeFileSync(file, '{}')
+      asleep = false
+    }
+    try {
+      await Promise.all([
+        h.receive(dmText(ALICE, '醒醒', inTopic(THREAD))),
+        h.receive(dmText(ALICE, '第二則', inTopic(THREAD))),
+      ])
+    } finally {
+      delete process.env.HERDR_CLOSED_FILE
+    }
+    expect(reopened).toEqual(['超級團隊:PM']) // two messages, one wake
+    expect(herdr.prompts.map(p => p.pane)).toEqual([ROLE, ROLE])
+    expect(sentTexts().filter(t => t.includes('正在喚醒「PM」'))).toHaveLength(1)
+    expect(h.channel()).toHaveLength(0)
+  })
+
+  test('a role pane being put to sleep right now is woken instead of typed into', async () => {
+    await roleSetup()
+    const file = sleepRecords({ '超級團隊:PM': { kind: 'role', chat: CHAT, topic: 'PM', pane: ROLE, closing: true } })
+    const reopened: string[] = []
+    herdr.reopenClosed = async (key: string) => {
+      reopened.push(key)
+      writeFileSync(file, '{}')
+    }
+    try {
+      await h.receive(dmText(ALICE, '在嗎', inTopic(THREAD)))
+    } finally {
+      delete process.env.HERDR_CLOSED_FILE
+    }
+    expect(reopened).toEqual(['超級團隊:PM'])
+    expect(herdr.prompts.map(p => p.pane)).toEqual([ROLE])
+  })
+
+  test('waking a role pane fails → warning in the topic, nothing typed', async () => {
+    await roleSetup()
+    const base = herdr.listAgents.bind(herdr)
+    herdr.listAgents = async () => {
+      const j = JSON.parse(await base())
+      j.result.agents = j.result.agents.filter((a: { pane_id: string }) => a.pane_id !== ROLE)
+      return JSON.stringify(j)
+    }
+    sleepRecords({ '超級團隊:PM': { kind: 'role', chat: CHAT, topic: 'PM', pane: 'w82:pOLD' } })
+    herdr.reopenClosed = async () => { throw new Error('沒有準備好') }
+    try {
+      await h.receive(dmText(ALICE, '在嗎', inTopic(THREAD)))
+    } finally {
+      delete process.env.HERDR_CLOSED_FILE
+    }
+    expect(herdr.prompts).toHaveLength(0)
+    expect(sentTexts().at(-1)).toContain('叫不醒「PM」')
   })
 
   function roleWatch(): string {

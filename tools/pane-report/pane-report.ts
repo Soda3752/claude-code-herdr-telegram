@@ -2,9 +2,10 @@
 // pane-report：託管中的 pane 回報給總管的 CLI。驗證後把一行 JSON 附加到事件檔。
 // 用法見同目錄 README.md。
 
+import { spawnSync } from "node:child_process";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   BLOCK_KINDS,
@@ -26,6 +27,8 @@ const USAGE = `用法：
   pane-report handoff  --summary <為什麼要交接>（請外掛替這個 pane 寫交接文件 → /clear → 重讀）
   pane-report block    --summary <一句話> --kind <${BLOCK_KINDS.join("|")}>
                        [--question <問題> --choice <選項> --choice <選項> ... [--recommended <0-based 索引>]] ...
+  pane-report wake-send --to <topic 名稱｜總管:topic> --text <要傳的話>
+                       （傳話給同群組另一個 topic pane；它在休眠就先喚醒，約 20 秒）
   pane-report complete --summary <一句話> --verification <怎麼驗的> --residual-risk <剩下的風險>
                        [--changed-file <路徑> ...] [--file <路徑> ...]
 
@@ -164,6 +167,7 @@ export function main(argv: string[], env: Record<string, string | undefined> = p
     (command ? console.log : console.error)(USAGE);
     return command ? 0 : 2;
   }
+  if (command === "wake-send") return wakeSend(rest, env);
   if (!(command in ALLOWED)) {
     console.error(`pane-report：未知的子指令「${command}」\n\n${USAGE}`);
     return 2;
@@ -223,6 +227,39 @@ export function main(argv: string[], env: Record<string, string | undefined> = p
     return 1;
   }
   console.log(JSON.stringify({ ok: true, id: event.id, file }));
+  return 0;
+}
+
+const PANES_PY = resolve(dirname(import.meta.path), "../herdr-restore/panes.py");
+
+/** wake-send：交給 panes.py send（拿共用鎖 → 休眠中先喚醒 → herdr agent prompt），這裡只驗參數。 */
+function wakeSend(rest: string[], env: Record<string, string | undefined>): number {
+  let values: { to?: string; text?: string };
+  try {
+    ({ values } = parseArgs({ args: rest, options: { to: { type: "string" }, text: { type: "string" } }, strict: true }));
+  } catch (e) {
+    console.error(`pane-report：${(e as Error).message}\n\n${USAGE}`);
+    return 2;
+  }
+  if (!values.to?.trim() || !values.text?.trim()) {
+    console.error(`pane-report：wake-send 需要 --to 與 --text\n\n${USAGE}`);
+    return 2;
+  }
+  const pane = env.HERDR_PANE_ID?.trim();
+  if (!pane) {
+    console.error("pane-report：不在 Herdr pane 裡執行（找不到環境變數 HERDR_PANE_ID），未送出");
+    return 3;
+  }
+  const r = spawnSync("python3", ["-I", PANES_PY, "send", values.to.trim(), values.text, "--from-pane", pane], {
+    encoding: "utf8",
+    env: env as NodeJS.ProcessEnv,
+    timeout: 300_000,
+  });
+  if (r.stdout) process.stdout.write(r.stdout);
+  if (r.status !== 0) {
+    console.error(`pane-report：wake-send 沒送出\n${(r.stderr || r.stdout || String(r.error ?? "")).trim()}`);
+    return 1;
+  }
   return 0;
 }
 

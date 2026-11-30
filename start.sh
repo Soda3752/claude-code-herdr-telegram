@@ -18,6 +18,10 @@ fi
 # record-master hook 靠這個名稱登記 session，重開機後 restore.sh 才接得回原對話
 export HERDR_MASTER_NAME=agents
 
+# 閒置 topic pane 自動休眠的常駐程式（已在跑就會自己結束）。設定：~/.claude/channels/auto-sleep.json
+nohup python3 -I "$REPO/tools/auto-sleep/sweeper.py" --loop >/dev/null 2>>"$HOME/.claude/channels/auto-sleep.err" &
+disown 2>/dev/null
+
 FORK_MCP=$(cat <<EOF
 {"mcpServers":{"telegram":{"command":"bun","args":["run","--cwd","$REPO/plugins/telegram","--shell=bun","--silent","start"]}}}
 EOF

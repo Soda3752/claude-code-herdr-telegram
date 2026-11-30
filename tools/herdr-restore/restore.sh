@@ -43,16 +43,30 @@ while [ $# -gt 0 ]; do
   shift
 done
 
-log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*"; }
+LOG_FILE="$HOME/Library/Logs/herdr-restore.log"
+log() { printf '%s %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$LOG_FILE"; }
+printf '\n===== %s =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" >>"$LOG_FILE"
 SUMMARY=()
 
 # ---------- Herdr ----------
 
 herdr_running() { herdr status server 2>/dev/null | grep -q 'status: running'; }
 
+# 有沒有終端機版的 herdr 畫面接在 session 上（只有 Herdr.app 或背景 server 在跑時不算）
+herdr_client_attached() { pgrep -f '^(/[^ ]*/)?herdr( --session [^ ]+)?$' >/dev/null; }
+
 ensure_herdr() {
   if herdr_running; then
-    log "Herdr 已在執行"
+    if herdr_client_attached; then
+      log "Herdr 已在執行，iTerm 已接上"
+      return 0
+    fi
+    if [ "$DRY_RUN" = 1 ]; then
+      log "[空跑] Herdr 在背景執行但 iTerm 沒接上，會開 iTerm 視窗接上"
+      return 0
+    fi
+    log "Herdr 在背景執行但 iTerm 沒接上，開 iTerm 視窗接上⋯"
+    open_iterm_herdr || exit 1
     return 0
   fi
   if [ "$DRY_RUN" = 1 ]; then
@@ -60,13 +74,7 @@ ensure_herdr() {
     return 1
   fi
   log "Herdr 沒在執行，用 iTerm 開啟⋯"
-  osascript >/dev/null <<'OSA'
-tell application "iTerm"
-  activate
-  set w to (create window with default profile)
-  tell current session of w to write text "herdr"
-end tell
-OSA
+  open_iterm_herdr || exit 1
   for _ in $(seq 1 60); do
     herdr_running && break
     sleep 1
@@ -78,6 +86,35 @@ OSA
   # 給 Herdr 時間把每個 pane 的 claude --resume 打進去
   log "Herdr 已啟動，等 pane 復原（20 秒）⋯"
   sleep 20
+}
+
+open_iterm_herdr() {
+  # iTerm 冷啟動時，AppleScript 太早送會失敗（3.7 升級後實際發生過）：
+  # 先用 open 叫起 iTerm，等它能回應 AppleScript，再開視窗；開視窗失敗就重試並印出錯誤
+  open -a iTerm
+  local ok=0 err=""
+  for _ in $(seq 1 30); do
+    if osascript -e 'tell application "iTerm" to get version' >/dev/null 2>&1; then ok=1; break; fi
+    sleep 1
+  done
+  [ "$ok" = 1 ] || log "⚠️ iTerm 30 秒內沒回應 AppleScript，仍嘗試開視窗"
+  ok=0
+  for attempt in 1 2 3 4 5; do
+    if err=$(osascript 2>&1 >/dev/null <<'OSA'
+tell application "iTerm"
+  activate
+  set w to (create window with default profile)
+  tell current session of w to write text "herdr"
+end tell
+OSA
+    ); then ok=1; break; fi
+    log "  開 iTerm 視窗失敗（第 ${attempt} 次）：$err"
+    sleep 2
+  done
+  if [ "$ok" != 1 ]; then
+    log "❌ 開不了 iTerm 視窗，請手動在 iTerm 執行 herdr 後再跑一次"
+    return 1
+  fi
 }
 
 # ---------- 判斷 ----------
@@ -129,25 +166,25 @@ stop_foreground() { # $1 = pane_id
 #   - 新資料夾的信任提示：游標預設停在「No, exit」，要先往下移到「Yes, I trust this folder」再按 Enter
 #   - development channels 警告：預設選項 1 就是要的，按 Enter
 answer_prompts() { # $1 = pane_id
-  local pane="$1" screen last=""
-  for _ in 1 2 3 4 5 6; do
+  # 電腦負載高時提示可能晚出現、Enter 也可能被吃掉：最多等 60 秒，
+  # 只要提示還在畫面上就重按，直到 development channels 警告處理掉為止
+  local pane="$1" screen dev_done=0
+  for _ in $(seq 1 20); do
     sleep 3
-    screen=$(herdr pane read "$pane" --source visible 2>/dev/null)
-    # 按過之後畫面沒變，代表提示已經處理掉、只是文字還留在畫面上，不再重按
-    [ "$screen" = "$last" ] && continue
-    if grep -qE '❯ *(No, exit|[0-9]+\. *No)' <<<"$screen" && grep -qi 'trust this folder' <<<"$screen"; then
+    screen=$(herdr pane read "$pane" --source visible --lines 40 2>/dev/null)
+    if grep -qi 'trust this folder' <<<"$screen" && grep -qE '❯ *(No, exit|[0-9]+\. *No)' <<<"$screen"; then
       log "  信任這個資料夾（↓ Enter）"
       herdr pane send-keys "$pane" down >/dev/null 2>&1
       herdr pane send-keys "$pane" enter >/dev/null 2>&1
-      sleep 1
-      last=$(herdr pane read "$pane" --source visible 2>/dev/null)
-    elif grep -qiE 'local development|trust (this|the) folder|Enter to confirm' <<<"$screen"; then
+    elif grep -qiE 'Loading development channels|trust (this|the) folder|Enter to confirm' <<<"$screen"; then
       log "  回答開機提示（Enter）"
       herdr pane send-keys "$pane" enter >/dev/null 2>&1
-      sleep 1
-      last=$(herdr pane read "$pane" --source visible 2>/dev/null)
+      dev_done=1
+    elif [ "$dev_done" = 1 ]; then
+      return 0   # 按過且提示已消失
     fi
   done
+  [ "$dev_done" = 1 ] || log "  ⚠️ 60 秒內沒看到開機提示，請到 pane $pane 確認畫面"
 }
 
 # ---------- 每隻總管 ----------

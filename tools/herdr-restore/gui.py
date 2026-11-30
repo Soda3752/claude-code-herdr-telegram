@@ -30,6 +30,10 @@ MASTERS_FILE = Path(os.environ.get("HERDR_MASTERS_FILE", HOME / ".claude/channel
 REGISTRY = Path(os.environ.get("HERDR_MASTER_REGISTRY", HOME / ".claude/channels/masters"))
 BINDINGS = HOME / ".claude/channels/telegram/topic-bindings.json"
 CLOSED_FILE = Path(os.environ.get("HERDR_CLOSED_FILE", HOME / ".claude/channels/herdr-closed.json"))
+AUTO_CONFIG = Path(os.environ.get("AUTO_SLEEP_CONFIG", HOME / ".claude/channels/auto-sleep.json"))
+AUTO_STATE = Path(os.environ.get("AUTO_SLEEP_STATE", HOME / ".claude/channels/auto-sleep-state.json"))
+AUTO_PID = HOME / ".claude/channels/auto-sleep.pid"
+AUTO_MODES = ("observe", "on", "off")
 DRY_RUN = "--dry-run" in sys.argv
 ENV = dict(os.environ, PATH=f"{HOME}/.local/bin:{HOME}/.bun/bin:/opt/homebrew/bin:/usr/local/bin:" + os.environ.get("PATH", ""))
 
@@ -117,6 +121,67 @@ def master_pane(name: str, agents: list[dict]) -> str | None:
     return None
 
 
+# ---------- 自動休眠（tools/auto-sleep） ----------
+
+def write_json(p: Path, data) -> None:
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    tmp.replace(p)
+
+
+def auto_config() -> dict:
+    raw = read_json(AUTO_CONFIG, {})
+    mode = raw.get("mode") or ("on" if raw.get("enabled") else "observe")
+    return {"mode": mode if mode in AUTO_MODES else "observe", "idleMinutes": raw.get("idleMinutes", 30),
+            "neverSleep": list(raw.get("neverSleep") or [])}
+
+
+def save_auto_config(cfg: dict) -> None:
+    raw = read_json(AUTO_CONFIG, {})
+    raw.pop("enabled", None)
+    raw.update(cfg)
+    write_json(AUTO_CONFIG, raw)
+
+
+def sweeper_alive() -> bool:
+    try:
+        pid = int(AUTO_PID.read_text().strip())
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def annotate_auto(groups: list[dict], closed: dict) -> dict:
+    """每個 topic pane 補上閒置分鐘、剩幾分鐘休眠、是否在白名單；休眠中的補上自動／手動與時間。"""
+    import time
+    from datetime import datetime
+    cfg = auto_config()
+    state = read_json(AUTO_STATE, {})
+    now = time.time()
+    for g in groups:
+        for it in g["items"]:
+            key = f"{g['name']}:{it['label']}"
+            it["key"] = key
+            it["never"] = key in cfg["neverSleep"]
+            if it.get("closed"):
+                rec = closed.get(it["target"], {})
+                it["auto"] = bool(rec.get("auto"))
+                try:
+                    it["since"] = datetime.fromisoformat(rec["closed_at"]).astimezone().strftime("%m/%d %H:%M")
+                except (KeyError, ValueError):
+                    it["since"] = ""
+                continue
+            st = state.get(key) or {}
+            it["eligible"] = key in state or it["never"]  # 自動休眠管得到的 pane（雜項 tab 不在 state 裡）
+            start = st.get("idle_from") or st.get("idle_since")
+            if it.get("pane") and st.get("pane") == it["pane"] and start:
+                idle = max(0, int((now - start) // 60))
+                it["idle_min"] = idle
+                it["left_min"] = max(0, int(cfg["idleMinutes"]) - idle)
+    return {**cfg, "alive": sweeper_alive()}
+
+
 def collect(with_memory: bool) -> dict:
     masters = read_json(MASTERS_FILE, {}).get("masters", [])
     agents = herdr_json("agent", "list").get("result", {}).get("agents", [])
@@ -160,6 +225,7 @@ def collect(with_memory: bool) -> dict:
                                    "agent": rec.get("agent", ""), "status": "休眠中", "delete": key})
         groups.append(g)
 
+    auto = annotate_auto(groups, closed)
     total = None
     if with_memory and herdr_up:
         panes = [p for g in groups for p in [g["pane"]] + [i["pane"] for i in g["items"]] if p]
@@ -175,7 +241,7 @@ def collect(with_memory: bool) -> dict:
                 i["mem"] = mem.get(i["pane"]) if i["pane"] else None
             g["total"] = (g["mem"] or 0) + sum(i["mem"] or 0 for i in g["items"])
         total = sum(g["total"] for g in groups)
-    return {"groups": groups, "herdr_up": herdr_up, "total_mem": total, "dry_run": DRY_RUN}
+    return {"groups": groups, "herdr_up": herdr_up, "total_mem": total, "dry_run": DRY_RUN, "auto": auto}
 
 
 # ---------- 給網頁呼叫的 API ----------
@@ -187,6 +253,27 @@ class Api:
 
     def state(self, with_memory: bool = True) -> dict:
         return collect(with_memory)
+
+    def set_auto(self, mode: str | None = None, minutes: int | None = None) -> dict:
+        """切換自動休眠模式（observe／on／off）或閒置門檻；常駐程式下一輪（60 秒內）生效。"""
+        cfg = auto_config()
+        if mode in AUTO_MODES:
+            cfg["mode"] = mode
+        if minutes is not None:
+            cfg["idleMinutes"] = max(5, min(24 * 60, int(minutes)))
+        if not DRY_RUN:
+            save_auto_config({"mode": cfg["mode"], "idleMinutes": cfg["idleMinutes"]})
+        return cfg
+
+    def toggle_never(self, key: str) -> bool:
+        """把「總管:topic」加進／移出永不休眠白名單，回傳現在是否在白名單裡。"""
+        cfg = auto_config()
+        never = cfg["neverSleep"]
+        on = key not in never
+        never = never + [key] if on else [k for k in never if k != key]
+        if not DRY_RUN:
+            save_auto_config({"neverSleep": never})
+        return on
 
     def run(self, action: str, target: str = "") -> bool:
         """在背景跑 menu.sh run <動作> <對象>，輸出逐行推到網頁。同時只跑一件。"""

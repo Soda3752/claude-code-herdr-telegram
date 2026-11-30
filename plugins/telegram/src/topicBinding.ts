@@ -171,22 +171,84 @@ export function closedFile(): string {
   return process.env.HERDR_CLOSED_FILE || join(homedir(), '.claude', 'channels', 'herdr-closed.json')
 }
 
-function closedTopicKey(chat_id: string, workspace: string): string | undefined {
-  let closed: Record<string, { kind?: string; chat?: string; topic?: string }>
+type ClosedRecord = { kind?: string; chat?: string | number; topic?: string; pane?: string }
+
+function closedRecords(): Array<[string, ClosedRecord]> {
   try {
-    closed = JSON.parse(readFileSync(closedFile(), 'utf8'))
+    return Object.entries(JSON.parse(readFileSync(closedFile(), 'utf8')) as Record<string, ClosedRecord>)
   } catch {
-    return undefined
+    return []
   }
-  return Object.entries(closed).find(([, r]) => r.kind === 'topic' && r.chat === chat_id && r.topic === workspace)?.[0]
+}
+
+/** Sleep record for (chat, topic) — `kind` topic = project agent, role = team role pane. */
+function closedKey(chat_id: string, workspace: string, kind: 'topic' | 'role'): string | undefined {
+  return closedRecords().find(([, r]) => r.kind === kind && String(r.chat) === chat_id && r.topic === workspace)?.[0]
+}
+
+/**
+ * The sleep record of a pane that still looks alive: the auto-sleep sweeper
+ * (tools/auto-sleep) writes the record before it stops Claude, so a message
+ * landing mid-close sees it and wakes the pane instead of typing into a dying one.
+ */
+function closingKeyForPane(pane: string): string | undefined {
+  return closedRecords().find(([, r]) => r.pane === pane)?.[0]
+}
+
+/**
+ * The pane to deliver to. A pane put to sleep (its record in herdr-closed.json
+ * still names this pane id) is woken first and its new pane id returned — so a
+ * questionnaire answered after the asker fell asleep still reaches it. When the
+ * pane is gone with no record (already woken under a new id), the asker is found
+ * again through the topic the question was posted in.
+ */
+export async function wakeIfAsleep(pc: PluginContext, pane: string, where?: { chat_id: string; thread_id?: number }): Promise<string> {
+  const hit = closedRecords().find(([, r]) => r.pane === pane)
+  if (hit && pc.herdr.reopenClosed) {
+    const [key, r] = hit
+    const chat_id = String(r.chat ?? '')
+    const topic = r.topic ?? key
+    await wakeClosed(pc, chat_id, topic, key)
+    const next = r.kind === 'role' ? (await rolePaneInfo(pc, topic))?.pane : getBinding(pc, chat_id, topic)?.pane
+    if (!next) throw new Error(`woke ${key} but cannot find its new pane`)
+    pc.log(`telegram channel: woke sleeping pane ${pane} → ${next} (${key})\n`)
+    return next
+  }
+  if (!where || where.thread_id == null || (await paneAlive(pc, pane))) return pane
+  const topic = workspaceForThread(pc, where.chat_id, where.thread_id)
+  if (!topic) return pane
+  const next = (await rolePaneOrWake(pc, where.chat_id, topic))?.pane ?? getBinding(pc, where.chat_id, topic)?.pane
+  if (!next || next === pane) return pane
+  pc.log(`telegram channel: pane ${pane} is gone; topic ${topic} is now ${next}\n`)
+  return next
+}
+
+/** One wake per sleep record at a time; later callers wait for the same one. */
+const waking = new WeakMap<PluginContext, Map<string, Promise<void>>>()
+
+async function wakeClosed(pc: PluginContext, chat_id: string, workspace: string, key: string): Promise<void> {
+  let inflight = waking.get(pc)
+  if (!inflight) waking.set(pc, (inflight = new Map()))
+  const pending = inflight.get(key)
+  if (pending) return pending
+  const job = (async () => {
+    await sendText(pc, { chat_id, topic: workspace, text: `⏰ 正在喚醒「${workspace}」，約 20 秒…` })
+      .catch(err => pc.log(`telegram channel: topic ${workspace}: wake notice failed: ${err}\n`))
+    // panes.py waits on the shared sleep lock, so a close in progress finishes first
+    await pc.herdr.reopenClosed!(key)
+  })()
+  inflight.set(key, job)
+  try {
+    await job
+  } finally {
+    inflight.delete(key)
+  }
 }
 
 async function reopenClosed(pc: PluginContext, chat_id: string, workspace: string): Promise<Resolution | undefined> {
-  const key = closedTopicKey(chat_id, workspace)
+  const key = closedKey(chat_id, workspace, 'topic')
   if (!key || !pc.herdr.reopenClosed) return undefined
-  await sendText(pc, { chat_id, topic: workspace, text: `🔄 正在接回「${workspace}」的專案 Agent（上次關閉前的對話），約 30 秒…` })
-    .catch(err => pc.log(`telegram channel: topic ${workspace}: reopen notice failed: ${err}\n`))
-  await pc.herdr.reopenClosed(key)
+  await wakeClosed(pc, chat_id, workspace, key)
   const b = getBinding(pc, chat_id, workspace)
   if (!b?.nonce || !(await paneAlive(pc, b.pane))) throw new Error(`reopened ${key} but its pane is not running`)
   pc.log(`telegram channel: topic ${workspace}: reopened closed agent ${b.pane}\n`)
@@ -214,7 +276,7 @@ export async function ensureAgent(pc: PluginContext, chat_id: string, workspace:
     // A pane bound by hand to a topic that is not a workspace name (e.g. one
     // pane per person in a shared group) stays bound while it is alive.
     const pinned = getBinding(pc, chat_id, workspace)
-    if (pinned?.nonce && (await paneAlive(pc, pinned.pane))) {
+    if (pinned?.nonce && (await paneAlive(pc, pinned.pane)) && !closingKeyForPane(pinned.pane)) {
       return { kind: 'agent', pane: pinned.pane, nonce: pinned.nonce, fresh: false }
     }
     const reopened = await reopenClosed(pc, chat_id, workspace)
@@ -317,13 +379,33 @@ async function agentForMessage(pc: PluginContext, ctx: Context): Promise<Target 
     const { pane, nonce } = res
     return { chat_id, workspace, pane, wrap: t => userPrompt(nonce, workspace, t, from) }
   }
-  const role = await rolePaneInfo(pc, workspace).catch(err => {
+  const role = await rolePaneOrWake(pc, chat_id, workspace)
+  if (!role) return undefined
+  // Keyed by topic, not pane: a pane woken from sleep gets a new pane id but keeps its conversation
+  const brief = needsBrief(pc, `topic:${workspace}`, role.session) ? `${roleBrief(workspace)}\n\n` : ''
+  return { chat_id, workspace, pane: role.pane, wrap: t => brief + rolePanePrompt(workspace, t, from) }
+}
+
+/**
+ * The role pane for this topic; a sleeping one (record in herdr-closed.json,
+ * kind role) is woken first. Undefined = no role pane, the coordinator gets it.
+ */
+async function rolePaneOrWake(pc: PluginContext, chat_id: string, workspace: string): Promise<{ pane: string; session?: string } | undefined> {
+  const lookup = () => rolePaneInfo(pc, workspace).catch(err => {
     pc.log(`telegram channel: topic ${workspace}: role pane lookup failed, passing to coordinator: ${err}\n`)
     return undefined
   })
-  if (!role) return undefined
-  const brief = needsBrief(pc, role.pane, role.session) ? `${roleBrief(workspace)}\n\n` : ''
-  return { chat_id, workspace, pane: role.pane, wrap: t => brief + rolePanePrompt(workspace, t, from) }
+  const role = await lookup()
+  const key = role ? closingKeyForPane(role.pane) : closedKey(chat_id, workspace, 'role')
+  if (!key || !pc.herdr.reopenClosed) return role
+  try {
+    await wakeClosed(pc, chat_id, workspace, key)
+  } catch (err) {
+    pc.log(`telegram channel: topic ${workspace}: waking role pane failed: ${err}\n`)
+    await sendText(pc, { chat_id, topic: workspace, text: `⚠️ 叫不醒「${workspace}」：${errText(err)}` }).catch(() => {})
+    return undefined
+  }
+  return lookup()
 }
 
 /** Who wrote it, for groups where several people share a topic. Undefined in private chats. */
